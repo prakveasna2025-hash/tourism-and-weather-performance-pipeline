@@ -1,0 +1,140 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:  # allow manual trigger from Actions tab
+
+jobs:
+  unit-tests:
+    name: Unit tests (no database)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+
+      - name: Set up Python
+        run: uv python install 3.13
+
+      - name: Install dependencies
+        run: uv sync --locked --all-extras --dev
+
+      - name: Run unit tests (skip DB-dependent suites)
+        run: |
+          uv run pytest tests/test_date_utils.py \
+                          tests/test_validation_utils.py \
+                          tests/test_extractors.py \
+                          tests/test_validation.py \
+                          -v
+
+  integration-tests:
+    name: Integration tests (Postgres + Airflow schema)
+    runs-on: ubuntu-latest
+    # Only run on main pushes or manual trigger — integration tests are slower
+    if: github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch'
+
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: warehouse
+          POSTGRES_PASSWORD: warehouse
+          POSTGRES_DB: tourism_weather_dw
+        ports:
+          - 5435:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+
+      - name: Set up Python
+        run: uv python install 3.13
+
+      - name: Install dependencies
+        run: uv sync --locked --all-extras --dev
+
+      - name: Install Postgres client
+        run: sudo apt-get update && sudo apt-get install -y postgresql-client
+
+      - name: Bootstrap schema (SQL 01–06)
+        env:
+          PGHOST: localhost
+          PGPORT: 5435
+          PGUSER: warehouse
+          PGPASSWORD: warehouse
+          PGDATABASE: tourism_weather_dw
+        run: |
+          for f in sql/01_create_schemas.sql \
+                   sql/02_create_raw_tables.sql \
+                   sql/02b_add_raw_constraints.sql \
+                   sql/03_create_dim_date.sql \
+                   sql/04_create_dim_location.sql \
+                   sql/05_create_pipeline_runs.sql \
+                   sql/06_create_fact_tables.sql; do
+            echo "Running $f"
+            psql -v ON_ERROR_STOP=1 -f "$f"
+          done
+
+      - name: Seed minimal data for integrity tests
+        env:
+          PGHOST: localhost
+          PGPORT: 5435
+          PGUSER: warehouse
+          PGPASSWORD: warehouse
+          PGDATABASE: tourism_weather_dw
+        run: |
+          psql -v ON_ERROR_STOP=1 -c "
+            INSERT INTO analytics.dim_location (city_name, region, latitude, longitude)
+            VALUES ('Phnom Penh', 'Capital', 11.5564, 104.9282),
+                   ('Siem Reap', 'North', 13.3671, 103.8448),
+                   ('Sihanoukville', 'Coastal', 10.6253, 103.5234)
+            ON CONFLICT DO NOTHING;
+          "
+          psql -v ON_ERROR_STOP=1 -c "
+            INSERT INTO raw.weather_daily (city, time, temperature_2m_mean, precipitation_sum, relative_humidity_2m_mean, wind_speed_10m_max)
+            SELECT l.city_name, d.full_date::text, '27.5', '0.0', '70', '10.0'
+            FROM analytics.dim_location l
+            CROSS JOIN analytics.dim_date d
+            WHERE d.full_date BETWEEN '2019-01-01' AND '2019-01-05'
+            ON CONFLICT DO NOTHING;
+          "
+          psql -v ON_ERROR_STOP=1 -c "
+            INSERT INTO raw.exchange_rate_daily (date, purchase, sale, midpoint, exchange_rate, spread_market_day_x_1_over_oer_day_x_midpoint)
+            SELECT d.full_date::text, '4000', '4010', '4005', '4005', '0'
+            FROM analytics.dim_date d
+            WHERE d.full_date BETWEEN '2019-01-01' AND '2019-01-05'
+            ON CONFLICT DO NOTHING;
+          "
+          psql -v ON_ERROR_STOP=1 -c "
+            INSERT INTO raw.tourism_monthly (year, months, number_of_tourists)
+            VALUES ('2019', 'Jan', '100000')
+            ON CONFLICT DO NOTHING;
+          "
+          # Build fact + summary tables
+          psql -v ON_ERROR_STOP=1 -f sql/07_load_fact_tables.sql
+          psql -v ON_ERROR_STOP=1 -f sql/08_monthly_aggregations.sql
+          psql -v ON_ERROR_STOP=1 -f sql/09_monthly_tourism_weather_summary.sql
+
+      - name: Run integration tests
+        run: |
+          uv run pytest tests/test_data_warehouse.py \
+                          tests/test_integrity.py \
+                          -v
