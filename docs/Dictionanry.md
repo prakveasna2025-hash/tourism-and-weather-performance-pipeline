@@ -120,3 +120,23 @@ Postgres auth methods (scram-sha-256 vs md5): PostgreSQL 16 defaults to SCRAM; o
 # Cashed Credentials:
 
 Power BI and Windows Credential Manager remember failed logins. Fixing the server doesn't help until the cache is cleared.
+
+
+# scripts/bootstrap_db.sh:
+
+-> Creates schemas/raw/dim/audit/fact tables
+
+# scripts/build_analytics.sh:
+
+-> 	Loads facts + aggregations + summary
+
+# scripts/setup_airflow_connection.sh
+
+-> Registers Airflow → warehouse connection
+
+
+# Docker noted:
+
+-> Use docker compose down when you just want to restart or stop services while keeping your data.
+
+-> Use docker compose down -v when you want a total reset and are okay with losing all data stored in those containers.
