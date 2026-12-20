@@ -38,7 +38,6 @@ jobs:
   integration-tests:
     name: Integration tests (Postgres + Airflow schema)
     runs-on: ubuntu-latest
-    # Only run on main pushes or manual trigger — integration tests are slower
     if: github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch'
 
     services:
@@ -74,7 +73,7 @@ jobs:
       - name: Install Postgres client
         run: sudo apt-get update && sudo apt-get install -y postgresql-client
 
-      - name: Bootstrap schema (SQL 01–06)
+      - name: Bootstrap schema (SQL 01-06)
         env:
           PGHOST: localhost
           PGPORT: 5435
@@ -93,7 +92,7 @@ jobs:
             psql -v ON_ERROR_STOP=1 -f "$f"
           done
 
-      - name: Seed minimal data for integrity tests
+      - name: Seed minimal data for integrity tests (all 60 months)
         env:
           PGHOST: localhost
           PGPORT: 5435
@@ -108,27 +107,37 @@ jobs:
                    ('Sihanoukville', 'Coastal', 10.6253, 103.5234)
             ON CONFLICT DO NOTHING;
           "
+
           psql -v ON_ERROR_STOP=1 -c "
             INSERT INTO raw.weather_daily (city, time, temperature_2m_mean, precipitation_sum, relative_humidity_2m_mean, wind_speed_10m_max)
             SELECT l.city_name, d.full_date::text, '27.5', '0.0', '70', '10.0'
             FROM analytics.dim_location l
             CROSS JOIN analytics.dim_date d
-            WHERE d.full_date BETWEEN '2019-01-01' AND '2019-01-05'
+            WHERE d.day_of_month = 1
+              AND d.full_date BETWEEN '2019-01-01' AND '2023-12-01'
             ON CONFLICT DO NOTHING;
           "
+
           psql -v ON_ERROR_STOP=1 -c "
             INSERT INTO raw.exchange_rate_daily (date, purchase, sale, midpoint, exchange_rate, spread_market_day_x_1_over_oer_day_x_midpoint)
             SELECT d.full_date::text, '4000', '4010', '4005', '4005', '0'
             FROM analytics.dim_date d
-            WHERE d.full_date BETWEEN '2019-01-01' AND '2019-01-05'
+            WHERE d.day_of_month = 1
+              AND d.full_date BETWEEN '2019-01-01' AND '2023-12-01'
             ON CONFLICT DO NOTHING;
           "
+
           psql -v ON_ERROR_STOP=1 -c "
             INSERT INTO raw.tourism_monthly (year, months, number_of_tourists)
-            VALUES ('2019', 'Jan', '100000')
+            SELECT EXTRACT(YEAR FROM d.full_date)::text,
+                   TO_CHAR(d.full_date, 'Mon'),
+                   '100000'
+            FROM analytics.dim_date d
+            WHERE d.day_of_month = 1
+              AND d.full_date BETWEEN '2019-01-01' AND '2023-12-01'
             ON CONFLICT DO NOTHING;
           "
-          # Build fact + summary tables
+
           psql -v ON_ERROR_STOP=1 -f sql/07_load_fact_tables.sql
           psql -v ON_ERROR_STOP=1 -f sql/08_monthly_aggregations.sql
           psql -v ON_ERROR_STOP=1 -f sql/09_monthly_tourism_weather_summary.sql
